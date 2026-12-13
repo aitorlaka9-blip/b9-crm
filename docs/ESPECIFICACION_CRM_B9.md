@@ -673,3 +673,596 @@ El rol `anon` no tiene permisos sobre ninguna tabla (`revoke all`). Verificado e
 
 `ssoProtection.deploymentType = "prod_deployment_urls_and_all_previews"`: las previews y las URLs únicas de despliegue están protegidas por *Vercel Authentication*; **el alias de producción es público** (necesario para el equipo y para el conector de Claude). ⚠️ El valor por defecto de Vercel (`all_except_custom_domains`) bloqueaba el alias `*.vercel.app` con un 401 antes de llegar a la app: era la causa del error "No se ha podido completar el registro en el servicio de inicio de sesión" al añadir el conector en Claude.
 
+---
+
+## 9. Funcionalidades, módulo a módulo
+
+### 9.1 Acceso (login, invitaciones, cierre de sesión)
+
+| Paso | Detalle |
+|---|---|
+| Pantalla `/login` | Logo B9, botón **Entrar con Google** (`prompt=select_account`). En local, además, formulario de pruebas. Mensajes de error por `?error=`: `sin_acceso` ("Tu cuenta todavía no tiene acceso. Pide a Dirección que te invite."), `credenciales`, `google`. |
+| Primer login | Trigger §7.2. Si no está invitado → inactivo → `/auth/sin-acceso` cierra la sesión → login con aviso. |
+| Invitar | Ajustes → *Acceso al CRM* → email + rol → `invitaciones` (upsert). Si la persona ya había entrado alguna vez, se activa con ese rol y se enlaza con su ficha de equipo por email. |
+| Cambiar rol / quitar acceso | Ajustes. Quitar acceso borra también la invitación (para que no la recupere al volver a entrar). No se puede sobre uno mismo. |
+| Salir | `POST /auth/salir` → `signOut` → `/login`. |
+
+### 9.2 Propuestas
+
+#### 9.2.1 Lista (`/propuestas`)
+- **Filtros (pestañas):** *Abiertas* (borrador, enviada, en negociación) · *Por revisar* (`revisada = false`) · *Aceptadas* · *Denegadas* · *Sin respuesta* · *Todas*. Desplegable de vendedor (interno/ABX) y buscador (`ilike` sobre empresa, título del plan y contacto). Todo por query string (`?filtro=&q=&vendedor=`), renderizado en servidor.
+- **Orden:** `fecha_envio` descendente con nulos (borradores) primero, luego versión.
+- **Agrupación por oportunidad:** una tarjeta por oportunidad con sus versiones; si hay más de una, "N versiones".
+- **Cada fila muestra:** versión, título, etiqueta *Por revisar* si procede, servicios, €/mes, + importe único, fecha de envío, vendedor (interno/ABX), estado.
+- **Bloque de seguimiento** arriba (ver 9.2.5).
+- Botones **CSV** y **Nueva propuesta**.
+
+#### 9.2.2 Alta (`/propuestas/nueva`)
+Cuatro modos (selector en la sección "Cliente o lead"):
+1. **Lead nuevo** → crea oportunidad nueva, tipo `nueva`, versión `A`.
+2. **Otra versión de una propuesta** → elige una oportunidad existente; se copian sus datos de contacto y se **sugiere la siguiente letra libre** (A→B→C; si solo hay versiones no alfabéticas, como "final", se toma la letra que corresponde al número de versiones). Desde la ficha, el botón *Otra versión* (`?oportunidad=…&desde={propuesta}`) **copia además el plan** (tipo, título, servicios, importes, duración, preparada/vendida por).
+3. **Cliente actual (upsell / renovación)** → elige un cliente no dado de baja; se copian sus datos; tipo `upsell` por defecto; la oportunidad nueva queda con `cliente_id`.
+4. **Renovación con cambios** (solo desde el aviso de renovación: `?cliente=…&tipo=renovacion&contrato=…`) → parte del contrato actual (plan, importe mensual, setup 0, duración, servicios y personas de la propuesta original) y guarda `contrato_renovado_id`; al guardar se llama a `renovacion_en_negociacion`.
+
+#### 9.2.3 Formulario (campos y validaciones)
+| Sección | Campo | Obligatorio | Notas |
+|---|---|---|---|
+| Documento | Archivo PDF/MD | No | Arrastrar o elegir; extensiones `pdf, md, markdown, txt`. Al subirlo se lanza la extracción IA (9.7). |
+| Cliente | Empresa / marca | **Sí** | |
+| | Persona de contacto, sector, email, teléfono, Instagram | No | Email en minúsculas; Instagram sin "@". |
+| Plan | Título del plan | **Sí** | |
+| | Versión | No (def. A) | Única por oportunidad (error traducido: "Ya existe una versión con ese nombre para este cliente."). |
+| | Tipo | — | Cliente nuevo / Upsell / Renovación |
+| | Servicios | No | Chips multiselección del catálogo activo |
+| | Importe mensual (€), importe único (€) | No (def. 0) | `type=number step=0.01`, ≥ 0 |
+| | Duración (meses) | No (obligatoria para aceptar) | entero ≥ 1 |
+| Envío | Fecha de envío | No (def. hoy) | |
+| | Preparada por | No | Solo personas de B9 |
+| | Vendida por | No | Desplegable agrupado *Equipo interno B9* / *ABX*; deriva `vendida_por_tipo`. Si la IA leyó un nombre que no está en el equipo, se muestra "Según el documento: …". |
+| | Notas | No | |
+| | Guardar como | — | Enviada (def.) o Borrador (solo en alta) |
+
+**Guardado (`guardarPropuesta`):** crea o actualiza la oportunidad → crea o actualiza la propuesta (`revisada = true` siempre que la guarda una persona) → reemplaza `propuesta_servicios` → si es renovación con cambios, `renovacion_en_negociacion` → redirige a la ficha. Si falla el alta de la propuesta tras crear una oportunidad nueva, la borra (no deja oportunidades huérfanas). Errores traducidos: versión duplicada y "Este archivo ya está subido en otra propuesta" (hash duplicado).
+
+#### 9.2.4 Subida de archivo
+Componente `SubidaArchivo`: valida la extensión → calcula **SHA-256 en el navegador** (`crypto.subtle`) → sube directamente al bucket `propuestas` con la sesión del usuario (`upsert: true`) a `{año}/{hash[0:12]}_{nombre_saneado}` → devuelve `{path, nombre, hash}` al formulario (campos ocultos). Subir desde el navegador evita el límite de tamaño de las server actions.
+
+#### 9.2.5 Seguimiento ("¿Qué ha pasado con esta propuesta?")
+- **Condición:** `estado = enviada` y `dias_desde_envio >= 7`, ordenadas de la más antigua a la más reciente.
+- **Dónde:** bloque ámbar en la lista, texto en la ficha, lista "pendientes" del dashboard (ámbar ≥ 7 días, rojo ≥ 30) y notificación + resumen diario por email (§9.13).
+- **Botones:** *Aceptada* y *Denegada* (abren el modal: `?accion=aceptar|denegar`), *Sigue en negociación* (→ `en_negociacion`). A partir de 30 días: *Marcar sin respuesta* (→ `sin_respuesta`), destacado en la ficha.
+
+#### 9.2.6 Máquina de estados de la propuesta
+
+| Desde \ A | enviada | en_negociacion | sin_respuesta | aceptada | denegada | descartada_otra_version |
+|---|---|---|---|---|---|---|
+| **borrador** | "Marcar como enviada" | — | — | — | — | (automático si se acepta otra versión) |
+| **enviada** | — | "Sigue en negociación" | "Sin respuesta" | modal Aceptar | modal Denegar | automático |
+| **en_negociacion** | "Reabrir como enviada" | — | "Sin respuesta" | modal Aceptar | modal Denegar | automático |
+| **sin_respuesta** | "Reabrir como enviada" | — | — | modal Aceptar | modal Denegar | automático |
+| **aceptada / denegada / descartada** | — (cerradas) | | | | | |
+
+`cambiarEstado()` (server action) **rechaza** `aceptada`, `denegada` y `descartada_otra_version`: solo se llega a ellos por las funciones RPC.
+
+#### 9.2.7 Ficha de propuesta (`/propuestas/[id]`)
+Cabecera (empresa, plan · versión, estado, tipo, enlace a la ficha de cliente si existe, "Enviada hace N días" en ámbar a partir de 7) · pestañas de versiones de la misma oportunidad · barra de acciones de estado (+ papelera solo para Dirección) · aviso **"Creada automáticamente… revisa los datos"** con los avisos de la IA y los botones *Corregir* / *Está bien* (`marcarRevisada`) · bloque rojo con el **motivo del rechazo** · **Plan** (mensual, único, duración, **valor total = mensual × meses + único**, servicios, fecha de envío, preparada por, vendida por, vendedor, notas) · **Contacto** (enlaces `mailto:`, `tel:`, Instagram) · **Documento** (URL firmada de 1 h) · **Historial** de estados con fecha, hora y usuario.
+
+#### 9.2.8 Eliminar (solo Dirección)
+Borra el archivo del Storage y la propuesta; si la oportunidad se queda sin propuestas, la borra también.
+
+### 9.3 Aceptar una propuesta (modal)
+
+| Campo | Comportamiento |
+|---|---|
+| Ficha de cliente | Si la oportunidad ya tiene cliente: texto informativo ("Se añadirá a la ficha de X", "…como renovación del contrato actual"). Si no: desplegable *Crear cliente nuevo* / *Añadir a {cliente}*, con **candidatos detectados automáticamente** por mismo email o mismo nombre de empresa (comparación sin mayúsculas). Si hay candidatos, se preselecciona el primero y se avisa "Parece que este cliente ya existe. Revisa para no duplicarlo." |
+| Fecha de inicio * | Hoy por defecto; en renovaciones con cambios, la **fecha de fin del contrato que se renueva**. |
+| Responsable comercial | Equipo (B9 y ABX, ABX marcado); por defecto el vendedor de la propuesta o el responsable actual del cliente. Recibe los avisos de renovación. |
+| Responsables internos | Un desplegable por función interna (solo personas de B9); preseleccionados los actuales del cliente. |
+
+Al confirmar → `aceptar_propuesta` (§7.7) → redirección a `/clientes/{id}?nuevo=1` con el mensaje "Propuesta aceptada. Ficha de cliente actualizada."
+
+### 9.4 Denegar una propuesta (modal)
+Categoría * (radio: Precio, Timing / no es el momento, No encaja el servicio, Se fue con la competencia, Lo hace internamente, Sin respuesta, Otro) · Comentario * (mín. 3 caracteres) · "Volver a contactar el" (opcional, ≥ hoy; crea un recordatorio). Validación en el navegador, en la server action y en la base de datos (triple barrera).
+
+### 9.5 Clientes
+
+#### 9.5.1 Lista (`/clientes`)
+- **Filtros:** *Actuales* (onboarding, activo, en pausa, baja programada) · *Renovación próxima* (algún contrato con `renovacion_pendiente`; no visible para Equipo) · *Bajas* · *Todos*; buscador por empresa o contacto.
+- **Por cliente:** empresa; contacto · sector · planes no renovados (sin duplicados); **€/mes** (suma de contratos `en_vigor`), **fin del próximo contrato abierto** (en ámbar si su renovación está pendiente), estado. Equipo no ve importes ni fechas de fin.
+- Botón **CSV** (no para Equipo).
+
+#### 9.5.2 Ficha (`/clientes/[id]`)
+| Bloque | Contenido y acciones | Roles |
+|---|---|---|
+| Cabecera | Empresa, **selector de estado** (Onboarding / Activo / En pausa / *Dar de baja…* → modal con motivo obligatorio y fecha; fecha futura = baja programada), "Cliente desde", fecha de baja, **facturación mensual** (suma `en_vigor`) | Editar: Dirección/Comercial |
+| Aviso de renovación | Uno por contrato con `renovacion_pendiente`: "termina en N días (fecha)" o "terminó el … y no se ha gestionado", importe y duración, **4 acciones** (§9.6). Si hay una renovación en negociación, solo informa. | Dirección/Comercial |
+| Contratos | Cada periodo: plan, €/mes, inicio → **fin** ("(editada)" si es manual; lápiz para editarla, solo Dirección), meses, estado de renovación (Vigente, Renovación pendiente, Decisión pospuesta hasta…, En negociación, Renovado, No renueva). En los contratos abiertos sin aviso: desplegable "Gestionar renovación ahora". Botón **Upsell** (nueva propuesta para el cliente). | Dirección/Comercial |
+| Propuestas | Todas las propuestas de sus oportunidades, con estado y enlace | Dirección/Comercial |
+| Notas | Añadir (cualquier rol con acceso al cliente); borrar las propias (Dirección: todas); autor y fecha | Todos |
+| Motivos de baja / no renovación | Categoría, comentario, fecha | Dirección/Comercial |
+| Contacto | Datos con enlaces; modal **Editar** (empresa, contacto, sector, email, teléfono, Instagram, responsable comercial) | Ver: todos · Editar: Dirección/Comercial |
+| Responsables internos | Un desplegable por función (solo B9); botón "Guardar responsables" al cambiar | Ver: todos · Editar: Dirección/Comercial |
+| Archivos | Lista con tipo (contrato, factura, propuesta, otro) y URL firmada; subir (al bucket `clientes/{cliente_id}/…`) y borrar | Ver: todos · Subir/borrar: Dirección/Comercial |
+
+### 9.6 Renovaciones
+
+- **Fecha de fin** = inicio + duración (trigger), editable a mano por Dirección (y reversible).
+- **Cuándo hay aviso:** `renovacion_pendiente` (§6.4): contrato abierto que termina en ≤ 30 días (o ya vencido sin decidir), salvo pospuesto hasta una fecha futura.
+- **Las 4 acciones:**
+
+| Acción | UI | Efecto |
+|---|---|---|
+| **Renovar igual** | Modal de confirmación: "Se renueva {plan} por otros {N} meses a {€}/mes, sin setup. El nuevo periodo empieza el {fin}." | RPC `renovar_igual`: nuevo contrato encadenado, mismo €/mes, setup 0. |
+| **Renovar con cambios** | Enlace a "Nueva propuesta" en modo renovación | Propuesta de renovación (flujo normal de aceptar/denegar). Al aceptarla, el contrato nuevo empieza en la fecha de fin del anterior y el anterior pasa a `renovado`. Al denegarla, el contrato vuelve a `aviso_abierto`. |
+| **No renueva** | Modal: motivo (9 categorías, incl. *Resultados insuficientes* y *Problema de presupuesto*) + comentario obligatorios | RPC `no_renueva`: el cliente pasa a **Baja programada** hasta la fecha de fin (o a Baja si ya venció), salvo que tenga otro contrato posterior. |
+| **Posponer** | Modal: nueva fecha (> hoy). Aviso si es posterior al fin del contrato. | RPC `posponer_renovacion`. La comprobación diaria vuelve a avisar ese día. |
+
+- **Avisos automáticos:** ver §9.14 (30/15/7 días + fecha de posponer).
+
+### 9.7 Extracción de datos con IA (`src/lib/extraccion.ts`)
+
+| Aspecto | Valor |
+|---|---|
+| SDK | `@anthropic-ai/sdk` 1.9, `client.beta.messages.parse(...)` |
+| Modelo | `claude-opus-5-5` |
+| Parámetros | `max_tokens: 16000`, `output_config: { effort: "medium", format: betaZodOutputFormat(esquema) }` |
+| Respaldo ante rechazo | `betas: ["server-side-fallback-2026-07-01"]`, `fallbacks: "default"` (la API reintenta con otro modelo si el primero rechaza) |
+| Entrada | PDF → bloque `document` con `source: { type: "base64", media_type: "application/pdf" }`; Markdown/texto → bloque `document` con `source: { type: "text" }`. Más un texto con el nombre del archivo y el catálogo de servicios. |
+| Clave | `ANTHROPIC_API_KEY` (variable de entorno, solo servidor). Sin clave → error explícito. |
+| Errores | `stop_reason = refusal` → "La IA no ha podido procesar este documento. Rellena los datos a mano." · `max_tokens` o sin `parsed_output` → "La IA no ha devuelto datos válidos…" |
+| Coste orientativo | Céntimos por propuesta (PDF de pocas páginas) |
+
+**Esquema de salida (Zod, construido en cada llamada con el catálogo de servicios activos):**
+
+| Campo | Tipo | Descripción dada al modelo |
+|---|---|---|
+| `es_propuesta_comercial` | boolean | true si es una propuesta/presupuesto de B9 para un cliente |
+| `empresa` | string \| null | Empresa o marca del cliente (no B9) |
+| `nombre_contacto`, `sector`, `email`, `telefono` | string \| null | |
+| `instagram` | string \| null | Usuario sin @ |
+| `titulo_plan` | string \| null | p. ej. "Content Pro" |
+| `version` | string \| null | "A", "B", "C", "final"… solo si el documento lo indica |
+| `servicios` | enum[] | **Solo valores del catálogo** |
+| `importe_mensual` | number \| null | Cuota mensual en € sin IVA |
+| `importe_unico` | number \| null | Pago único sin IVA (0 si no hay) |
+| `duracion_meses` | int \| null | |
+| `fecha_documento` | string \| null | AAAA-MM-DD |
+| `preparada_por` | string \| null | Persona de B9 que firma |
+| `vendedor` | string \| null | Comercial (puede ser de ABX) |
+| `avisos` | string[] | Dudas para revisión humana |
+
+**Instrucciones del sistema (resumen fiel):** el cliente nunca es B9 ni ABX; importes en euros sin IVA (si solo hay precios con IVA, calcula la base al 21 % y avísalo); el mensual es la cuota recurrente (trimestral/anual → pasa a mensual y avisa); el único es lo que se paga una vez; con varias opciones de precio, extrae la recomendada o la primera y explica las demás en avisos; servicios solo del catálogo; si un dato no aparece → null, sin inventar.
+
+**Uso en el formulario (`extraerDatos`, server action):** comprueba duplicado por hash (si existe, enlace "Ver la propuesta de X") → descarga el archivo del Storage → extrae → `mapearDatos` → `planificar` → devuelve valores, plan, avisos y la extracción completa. El formulario **sobrescribe** los campos con lo extraído (solo los no nulos), cambia de modo si detecta oportunidad abierta (→ versión) o cliente existente (→ upsell) y muestra un recuadro verde con los avisos. La extracción se guarda en `propuestas.extraccion_ia`.
+
+### 9.8 Mapeo y decisión de destino (`src/lib/ingesta.ts`)
+
+- **`mapearDatos`**: servicios por nombre → ids; email a minúsculas; Instagram sin @; importe único nulo → 0; fecha solo si cumple `AAAA-MM-DD`; **búsqueda de personas** (`buscarPersona`) por nombre normalizado (minúsculas, sin tildes ni signos): coincidencia exacta → mismo primer nombre → uno contiene al otro. `preparada_por` solo entre personas de B9; `vendida_por` entre todo el equipo (si es de ABX, `vendida_por_tipo = abx`); si no se encuentra, se guarda el texto en `vendida_por_nombre`.
+- **`planificar`** — ¿dónde va la propuesta?
+  1. Clave de comparación de empresa: normalizada y **sin sufijos societarios** al final (`S.L.`, `SLU`, `S.A.`, "sociedad limitada", `SLP`, `SC`). Coincide si el **email es igual** o la **clave de empresa es igual**.
+  2. Si hay una **oportunidad coincidente con alguna propuesta abierta** (borrador/enviada/en negociación) → **nueva versión** de esa oportunidad: usa la versión del documento si está libre; si no, la siguiente letra.
+  3. Si no, si hay un **cliente coincidente** → oportunidad nueva enlazada al cliente, tipo **upsell**.
+  4. Si no → **lead nuevo**.
+  (Verificado: "PODCAST DEMO EMPRENDE S.L." → versión B de la oportunidad abierta; "Clinica Demo Sonrisa" sin tilde → upsell del cliente; "Gimnasio demo fuerte, SL" → upsell.)
+- **`crearPropuesta`**: crea la oportunidad si hace falta (nombre = empresa o nombre del archivo), inserta la propuesta (`revisada = false`, `origen`, estado `enviada` por defecto, fecha = la del documento o la del archivo), servicios; si falla, deshace la oportunidad creada.
+- **`procesarEntrante`** (Drive y Claude): hash → duplicada | extracción → no es propuesta | mapear → planificar → subir archivo → crear → notas → **notificación a Dirección** ("Nueva propuesta: {empresa}") → devuelve `creada` con destino, versión y avisos.
+
+### 9.9 Importación en bloque (`npm run importar -- "carpeta" [--si] [--borrador]`)
+1. Lista recursivamente `*.pdf`, `*.md`, `*.markdown` (ignora carpetas ocultas).
+2. Quita duplicados (por hash, dentro de la carpeta y contra la base de datos).
+3. Extrae con IA, **3 en paralelo**, con caché por hash en `{carpeta}/.b9-extracciones.json` (no paga dos veces).
+4. **Resumen en tabla** antes de crear nada: archivo, cliente, plan, €/mes, setup, meses, fecha (con `*` si se tomó la del archivo), destino (lead nuevo / versión nueva de… / upsell de… / otra versión en esta carpeta), nº de avisos; listado de avisos, de archivos que no son propuestas y de errores; total mensual propuesto.
+5. Pregunta `¿Crear estas N propuestas? (s/N)` (salvo `--si`).
+6. Crea por orden de fecha (para que las versiones queden A, B, C…), recalculando el destino antes de cada una; estado `enviada` (o `borrador` con `--borrador`), origen `importacion`, "Por revisar".
+7. Notifica a Dirección ("N propuestas importadas").
+Requiere `NEXT_PUBLIC_SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `ANTHROPIC_API_KEY`.
+
+### 9.10 Entrada automática desde Google Drive
+- **Apps Script** (`integraciones/drive-propuestas.gs`), en la cuenta de Google de B9. Propiedades del script: `CRM_URL`, `INGESTA_SECRET`.
+- `instalar()` (una vez): crea la carpeta **"B9 · Propuestas CRM"** con subcarpetas **"Procesadas"** y **"No son propuestas"**, y un disparador cada **10 minutos** de `revisarCarpeta()`.
+- `revisarCarpeta()`: máximo **10 archivos por ejecución**; solo `.pdf/.md/.markdown`; se salta los de **más de 4 MB** (límite de cuerpo de Vercel); envía `POST {CRM_URL}/api/ingesta` con `{nombre, contenido_base64, fecha}`; respuesta `creada`/`duplicada` → mueve a *Procesadas*; `no_es_propuesta`/`ignorado` → a *No son propuestas*; error → se queda y se reintenta en la siguiente pasada.
+- **Estado:** código listo y documentado en el README; **el script no está instalado** (el flujo principal es el conector de Claude).
+
+### 9.11 Conector de Claude (MCP) — `POST /api/mcp/{MCP_SECRET}`
+- **Qué hace:** desde cualquier conversación de claude.ai, Claude puede llamar a la herramienta **`subir_propuesta_al_crm`** con la propuesta en Markdown; el CRM la procesa como en 9.8 y devuelve el enlace.
+- **Protocolo:** MCP *Streamable HTTP*, **sin estado y sin sesiones**, respuestas JSON (no SSE). Métodos: `initialize` (devuelve `protocolVersion` = la del cliente, p. ej. `2025-11-25`; `capabilities.tools`; `serverInfo {name: "B9 CRM", version: "1.0.0"}`; `instructions`), `ping`, `tools/list`, `tools/call`, `notifications/*` (→ 202 sin cuerpo). Admite lotes (arrays JSON-RPC). `GET`/`DELETE` → 405. Método desconocido → error `-32601`.
+- **Herramienta:**
+  ```json
+  {
+    "name": "subir_propuesta_al_crm",
+    "title": "Subir propuesta al CRM de B9",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "titulo": { "type": "string", "description": "Título corto para el archivo, p. ej. \"Clínica Sonrisa - Content Pro - Opción A\"" },
+        "contenido_markdown": { "type": "string", "description": "La propuesta completa en Markdown" },
+        "notas": { "type": "string", "description": "Opcional: contexto interno útil" }
+      },
+      "required": ["titulo", "contenido_markdown"],
+      "additionalProperties": false
+    },
+    "annotations": { "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+  }
+  ```
+- **Comportamiento de `tools/call`:** contenido < 50 caracteres → `isError` "Falta el contenido completo…"; título saneado (sin `\/:*?"<>|`, máx. 120) → archivo `{titulo}.md` → `procesarEntrante(origen: "claude", notas)`. Textos de respuesta: *"Propuesta guardada en el CRM como {lead nuevo | versión X de la propuesta abierta de Y | upsell del cliente Z}: {empresa} · {plan} (versión V). Queda como "Enviada" y "Por revisar". Enlace: {url}"* (+ avisos de la IA) · *"Esta misma propuesta ya estaba en el CRM: {url}"* · *"El CRM no la ha reconocido como una propuesta comercial… No se ha guardado."* (`isError`).
+- **Autenticación:** el token va en la ruta porque los conectores personalizados de claude.ai sin OAuth no permiten cabeceras. La URL completa la ve Dirección en **Ajustes → Conectar con Claude** (con botón copiar) y **es secreta**.
+- **Detalles imprescindibles para que Claude lo acepte** (aprendidos en producción):
+  1. Las rutas de descubrimiento OAuth (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/register`, `/authorize`, `/token`) deben responder **404**, nunca una redirección al login.
+  2. El dominio debe ser **público** (sin la protección de Vercel; §8.6).
+- **Configuración en claude.ai (una vez por usuario):** *Ajustes → Conectores → Añadir conector personalizado* → nombre "B9 CRM" + URL. En *Ajustes → Perfil → Preferencias personales*, el texto (también copiable desde Ajustes del CRM): *"Trabajo en B9 Creative Studios. Cada vez que terminemos una propuesta comercial para un cliente o lead (y cada versión u opción de una misma propuesta), súbela al CRM con la herramienta subir_propuesta_al_crm del conector B9 CRM, enviando la propuesta completa en Markdown, y dime el enlace que devuelve."*
+- **Verificado** el 19/11/2026: secuencia real de Claude (`server/discover`, `initialize@2025-11-25`, `notifications/initialized`, `tools/list`, `tools/call`; agentes `python-httpx/0.28.1` y `Claude-User`) y propuesta de prueba extraída correctamente (1.200 €/mes, setup 300 €, 6 meses).
+
+### 9.12 Dashboard (`/`)
+
+| Indicador | Fórmula exacta |
+|---|---|
+| **MRR** (cifra principal, ≥ 48 px) | Σ `importe_mensual` de `v_contratos` con `en_vigor` y `estado_cliente ∈ {onboarding, activo, baja_programada}` |
+| Objetivo / faltan / % | `configuracion.objetivo_mrr` (def. 50.000); faltan = max(objetivo − MRR, 0); barra de progreso (`role="meter"`) |
+| Clientes pagando | nº de clientes distintos en el conjunto anterior |
+| En pausa | Σ de los contratos en vigor de clientes `en_pausa` (se muestra aparte, no suma) |
+| **Tasa de cierre este mes** | Propuestas con `fecha_decision ≥ día 1 del mes`: ganadas / decididas, donde decididas = {aceptada, denegada, sin_respuesta} (las descartadas por otra versión **no** cuentan). También en €: Σ mensual ganado / Σ mensual decidido. |
+| **Tasa de cierre 90 días** | Igual con `fecha_decision ≥ hoy − 90`; muestra €/mes ganados de €/mes decididos |
+| **MRR en riesgo (30 días)** | Σ mensual de contratos con `renovacion_pendiente` y `dias_para_fin ≤ 30` |
+| **Tasa de renovación 12 meses** | Contratos con `importe_mensual > 0`, `fecha_fin ≥ hoy − 365` y estado ∈ {renovado, no_renueva}: renovados / total. (Los trabajos puntuales no cuentan.) |
+| Renovaciones próximas | Contratos con `renovacion_pendiente`, por fecha de fin; días restantes o "vencido" |
+| Recordatorios | No completados con fecha ≤ hoy + 7; "Atrasado"/"Hoy"/fecha; botón **Hecho** |
+| Pendientes de respuesta | Propuestas `enviada`/`en_negociacion` por fecha de envío ascendente; días en ámbar (≥ 7) o rojo (≥ 30) |
+| Motivos de rechazo | Recuento de motivos `rechazo_propuesta` de los últimos 12 meses, por categoría, ordenado de mayor a menor. Barras horizontales de una sola serie (azul `#2a78d6`), valor al final, tooltip con % y vista de tabla. |
+| Rendimiento por vendedor | Propuestas con `fecha_envio` en los últimos 12 meses, sin borradores ni descartadas. Filas por tipo (Equipo interno / ABX) con desglose por persona: enviadas, cerradas, tasa de cierre (decididas), MRR ganado. |
+
+Rol Equipo → redirigido a `/clientes`.
+
+### 9.13 Notificaciones y emails
+- **Notificaciones (campanita):** contador de no leídas en la navegación; `/avisos` lista las 100 últimas; pulsar una la marca como leída **y abre su enlace**; "Marcar todo como leído".
+
+| Tipo | Clave (idempotencia) | Destinatarios | Cuándo |
+|---|---|---|---|
+| `renovacion` | `renovacion-{contrato}-{30\|15\|7}` / `…-pospuesto-{fecha}` | Dirección + usuario enlazado al responsable comercial | Comprobación diaria |
+| `seguimiento` | `seguimiento7-{propuesta}` / `seguimiento30-{propuesta}` | Dirección | Comprobación diaria |
+| `recordatorio` | `recordatorio-{id}` | Asignado (o Dirección) | Comprobación diaria |
+| `propuesta_nueva` | `propuesta-{id}` | Dirección | Alta por Drive/Claude |
+| `importacion` | `importacion-{timestamp}` | Dirección | Fin del script de importación |
+
+- **Emails (`src/lib/email.ts`):** Resend REST (`POST https://api.resend.com/emails`), remitente `EMAIL_REMITENTE`. Antes de enviar inserta en `emails_enviados` con su **clave única** (si ya existe → "repetido", no se envía). Sin `RESEND_API_KEY` → estado `simulado` (se registra, no se envía). Error de Resend → se borra el registro para reintentar al día siguiente. Destinatarios deduplicados y en minúsculas. Plantilla HTML propia (logo B9, título, párrafos, lista, botón).
+
+| Email | Clave | Para | Asunto |
+|---|---|---|---|
+| Renovación 30 días | `renovacion-{contrato}-30` | Dirección + responsable comercial (aunque sea de ABX) | "Renovación próxima: {empresa} ({N} días)" |
+| Renovación 15 / 7 días | `…-15`, `…-7` | Ídem | "Renovación sin gestionar: {empresa} ({N} días \| vencido)" |
+| Recordatorio de posponer | `renovacion-{contrato}-pospuesto-{fecha}` | Ídem | "Recordatorio: decidir la renovación de {empresa}" |
+| Resumen diario | `resumen-{AAAA-MM-DD}` | Dirección | "B9 CRM · N cosas pendientes hoy" (seguimientos nuevos y recordatorios) |
+
+### 9.14 Comprobación diaria (`GET /api/cron/diario`, `src/lib/diario.ts`)
+Vercel Cron `0 6 * * *` (07:00 en invierno / 08:00 en verano, hora de Madrid). `maxDuration` 300 s. Usa el cliente de servicio. "Hoy" = fecha en `Europe/Madrid` (en local, o con `PERMITIR_FECHA_SIMULADA=1`, se puede pasar `?hoy=AAAA-MM-DD`). Pasos:
+1. **Bajas programadas** con `fecha_baja ≤ hoy` → `baja`.
+2. **Renovaciones:** contratos `vigente | aviso_abierto | pospuesto` con `fecha_fin ≤ hoy + 30` de clientes que no estén en baja ni baja programada.
+   - Pospuesto: solo si `pospuesto_hasta ≤ hoy` y no se ha avisado ya por ese posponer → aviso "pospuesto"; si no, se ignora.
+   - Resto: umbral = 7 si quedan ≤ 7 días, 15 si ≤ 15, si no 30. Si ese umbral no se ha avisado: se marcan como avisados ese umbral **y los mayores** (si la primera comprobación ocurre a 10 días, solo se envía el de 15).
+   - Crea el registro del aviso si no existe y pasa el contrato a `aviso_abierto`.
+   - Envía notificación + email (§9.13).
+3. **Seguimiento de propuestas** `enviada` con ≥ 7 días: notificación de 7 o de 30 días (una vez cada una).
+4. **Recordatorios** pendientes con fecha ≤ hoy: notificación (una vez).
+5. **Un único email resumen** a Dirección si en los pasos 3–4 hubo algo nuevo.
+Devuelve JSON `{hoy, bajas, avisosRenovacion, emails[], seguimientos, recordatorios}`. **Probado** simulando días: avisos a 30/15/7 sin duplicados, ejecución repetida sin efectos, recordatorio de posponer el día elegido, baja programada ejecutada en su fecha.
+
+### 9.15 Ajustes (`/ajustes`, solo Dirección)
+1. **Acceso al CRM:** usuarios (nombre, email, rol, dar/quitar acceso; "Tú · Dirección" sin controles), invitaciones pendientes (cancelar), invitar (email + rol con descripción: *Dirección — ve y gestiona todo*, *Comercial — propuestas y clientes, sin Ajustes*, *Equipo — solo sus clientes asignados, sin importes*).
+2. **Conectar con Claude:** URL del conector y texto de preferencias, con botones copiar.
+3. **Objetivo de facturación mensual** (€/mes).
+4. **Equipo interno:** personas (nombre, email, B9/ABX), activar/desactivar; al añadir con un email que ya tiene login, se enlaza.
+5. **Servicios:** añadir; pulsar un servicio lo activa/desactiva (los inactivos no salen en el formulario ni en la IA).
+
+### 9.16 Exportación CSV
+Formato: **UTF-8 con BOM, separador `;`**, CRLF, comillas solo si hace falta (abre bien en Excel en español); decimales con coma.
+- **Propuestas** (`propuestas-AAAA-MM-DD.csv`): Empresa, Contacto, Sector, Email, Teléfono, Instagram, Plan, Versión, Tipo, Servicios (separados por " | "), Importe mensual (€), Importe único (€), Duración (meses), Fecha envío, Estado, Preparada por, Vendida por, Vendedor, Fecha decisión.
+- **Clientes** (`clientes-AAAA-MM-DD.csv`): Empresa, Contacto, Sector, Email, Teléfono, Instagram, Estado, Planes, Facturación mensual (€), Cliente desde, Próximo fin de contrato, Fecha de baja, Responsable comercial, Responsables internos ("Función: Persona").
+
+---
+
+## 10. Referencia de endpoints HTTP
+
+| Método y ruta | Autenticación | Entrada | Salida | Uso |
+|---|---|---|---|---|
+| `GET /login` | Pública | `?error=` | HTML | Pantalla de acceso |
+| `GET /auth/callback` | Pública | `?code=` | 302 → `/` o `/login?error=google` | Retorno de OAuth |
+| `POST /auth/salir` | Sesión | — | 303 → `/login` | Cerrar sesión |
+| `GET /auth/sin-acceso` | Sesión | — | 302 → `/login?error=sin_acceso` | Cuenta no invitada |
+| `GET /api/cron/diario` | `Bearer CRON_SECRET` | `?hoy=` (solo local o con `PERMITIR_FECHA_SIMULADA=1`) | `200 {hoy, bajas, avisosRenovacion, emails, seguimientos, recordatorios}` · 401 | Comprobación diaria |
+| `POST /api/ingesta` | `Bearer INGESTA_SECRET` | `{"nombre": "x.pdf", "contenido_base64": "...", "fecha": "ISO"}` (≤ 4,5 MB) | `{estado: "creada", propuesta_id, empresa, titulo, version, destino, avisos}` · `{estado: "duplicada", propuesta_id}` · `{estado: "no_es_propuesta"}` · `{estado: "ignorado"}` · 400/401/500 `{error}` | Drive (o cualquier integración) |
+| `POST /api/mcp/{token}` | Token en la ruta | JSON-RPC 2.0 (objeto o lote) | JSON-RPC · 202 para notificaciones · 401 | Conector de Claude |
+| `GET /api/export/propuestas` | Sesión (Dirección/Comercial) | — | `text/csv` · 403 | CSV |
+| `GET /api/export/clientes` | Sesión (Dirección/Comercial) | — | `text/csv` · 403 | CSV |
+| `GET /.well-known/*`, `/register`, `/authorize`, `/token` | — | — | **404** | Señal de "sin OAuth" para Claude |
+
+Ejemplo de llamada al conector:
+```bash
+curl -X POST "https://b9-crm-b9-studios.vercel.app/api/mcp/$MCP_SECRET" \
+  -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"subir_propuesta_al_crm","arguments":{"titulo":"Prueba - Content Pro","contenido_markdown":"# Propuesta Content Pro para Prueba SL\n\n1.200 €/mes durante 6 meses. Setup 300 €."}}}'
+```
+
+---
+
+## 11. Catálogo de Server Actions
+
+| Archivo | Acción | Rol | Qué hace |
+|---|---|---|---|
+| `login/actions.ts` | `entrarConGoogle()` | Público | Inicia OAuth con Google |
+| | `entrarConPassword(form)` | Solo local | Login de pruebas |
+| `propuestas/actions.ts` | `guardarPropuesta(prev, form)` | Dir/Com | Alta/edición (§9.2.3) |
+| | `cambiarEstado(id, estado)` | Dir/Com | Transiciones simples (no aceptar/denegar/descartar) |
+| | `eliminarPropuesta(id)` | Dir | §9.2.8 |
+| | `aceptarPropuesta(prev, form)` | Dir/Com | RPC `aceptar_propuesta`; campos `resp_{funcion_id}` |
+| | `denegarPropuesta(prev, form)` | Dir/Com | RPC `denegar_propuesta` |
+| | `marcarRevisada(id)` | Dir/Com | `revisada = true` |
+| `propuestas/extraer.ts` | `extraerDatos(path, nombre, hash)` | Dir/Com | Extracción IA para el formulario |
+| `clientes/actions.ts` | `actualizarCliente`, `cambiarEstadoCliente`, `guardarResponsables` | Dir/Com | Contacto, estado (no baja), responsables |
+| | `anadirNota`, `borrarNota` | Todos con acceso | Notas |
+| | `registrarArchivo`, `borrarArchivo` | Dir/Com | Archivos del cliente |
+| | `darDeBaja` | Dir/Com | RPC `dar_de_baja` |
+| | `renovarIgual`, `noRenueva`, `posponerRenovacion` | Dir/Com | RPC de renovación |
+| | `cambiarFechaFin` | Dir | RPC `cambiar_fecha_fin` (campo `recalcular` = volver a la calculada) |
+| `ajustes/actions.ts` | `anadirPersona`, `alternarPersona`, `anadirServicio`, `alternarServicio` | Dir | Catálogos |
+| | `invitarUsuario`, `borrarInvitacion`, `cambiarRol`, `alternarUsuario` | Dir | Acceso |
+| `acciones-inicio.ts` | `completarRecordatorio` | Dir/Com | |
+| | `guardarObjetivo` | Dir | `configuracion.objetivo_mrr` |
+| | `marcarNotificacion(id, enlace)`, `marcarTodasLeidas` | Todos | Notificaciones propias |
+
+Todas validan el rol con `exigirRol` **y** dependen de RLS/RPC en la base de datos. Las que devuelven `ResultadoForm` (`{error?}`) se usan con `useActionState` y muestran el error en la UI.
+
+---
+
+## 12. Variables de entorno y secretos
+
+| Variable | Dónde | Secreta | Valor/uso |
+|---|---|---|---|
+| `NEXT_PUBLIC_SUPABASE_URL` | Vercel, local | No | `https://bnrjuydxtknihghkslil.supabase.co` |
+| `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Vercel, local | No (pública, sujeta a RLS) | Clave `anon` |
+| `SUPABASE_SERVICE_ROLE_KEY` | Vercel (Production/Preview, *sensitive*), script de importación | **Sí** — salta RLS | Cron, ingesta, MCP, importación |
+| `ANTHROPIC_API_KEY` | Vercel (Production) | **Sí** | Extracción IA. La puso el dueño en Vercel; nadie más la ha visto. |
+| `CRON_SECRET` | Vercel (*sensitive*) | **Sí** | Vercel Cron la envía automáticamente |
+| `INGESTA_SECRET` | Vercel (*encrypted*, visible para el dueño) | **Sí** | Compartida con el Apps Script de Drive |
+| `MCP_SECRET` | Vercel (*encrypted*) | **Sí** | Llave del conector de Claude (va en la URL) |
+| `RESEND_API_KEY` | — (pendiente) | **Sí** | Sin ella los emails se simulan |
+| `EMAIL_REMITENTE` | Vercel | No | `B9 CRM <avisos@b9studios.com>` (requiere dominio verificado en Resend) |
+| `NEXT_PUBLIC_SITE_URL` | — (pendiente, a propósito) | No | Ponerla a `https://crm.b9studios.com` cuando el DNS esté activo (enlaces de emails y redirección OAuth) |
+| `NEXT_PUBLIC_DEV_LOGIN` | Solo local | No | `1` habilita login con contraseña. **Nunca en producción.** |
+| `PERMITIR_FECHA_SIMULADA` | Solo pruebas | No | Permite `?hoy=` en el cron fuera de desarrollo |
+
+Plantilla sin valores en `.env.example`. Ningún secreto está en el repositorio (verificado con `git ls-files`).
+
+---
+
+## 13. Servicios externos e integraciones
+
+| Servicio | Cuenta / recurso | Para qué | Estado | Coste |
+|---|---|---|---|---|
+| **GitHub** | `aitorlaka9-blip/b9-crm` (privado) | Código; Vercel despliega en cada push | Activo. App de Vercel instalada solo en este repo. | Gratis |
+| **Supabase** | Organización "B9 Creative Studios", proyecto `b9-crm` (`bnrjuydxtknihghkslil`), Frankfurt | Postgres, Auth (Google), Storage | Activo. ⚠️ **Plan Free**: el proyecto se pausa tras 7 días sin actividad y las copias son limitadas → **pasar a Pro (25 $/mes)**. | Free |
+| **Vercel** | Equipo `b9-studios`, proyecto `b9-crm`, región `fra1` | Hosting, funciones, cron | Activo. Plan Hobby (no permite añadir miembros al equipo). | Gratis |
+| **Anthropic** | Cuenta de API del dueño | Extracción IA (`claude-opus-5-5`) | Activo (verificado con propuesta real) | Por uso, céntimos por propuesta |
+| **Google Cloud** | Proyecto `b9-crm`, cliente OAuth web | Login con Google | Activo en **modo prueba** (usuarios de prueba: el dueño; pendiente Oier) | Gratis |
+| **Resend** | — | Emails | **Pendiente**: crear cuenta, verificar `b9studios.com` (registros DNS), poner `RESEND_API_KEY` | Gratis hasta 3.000/mes |
+| **DNS de b9studios.com** | Registrador por confirmar | `crm.b9studios.com` | **Pendiente**: `CNAME crm → 73e541fc1c622ba1.vercel-dns-017.com` y `TXT _vercel → vc-domain-verify=crm.b9studios.com,06ff54a8e167f7e131b5` | — |
+| **claude.ai** | Cuenta del dueño | Conector personalizado "B9 CRM" + preferencias | Activo | — |
+| **Google Drive / Apps Script** | Cuenta de Google de B9 | Ingesta automática desde carpeta | Código listo, no instalado | Gratis |
+| **Holded** | Cuenta de facturación de B9 | **Carga inicial puntual** (no hay integración permanente) | Usado una vez el 19/11/2026 | — |
+
+---
+
+## 14. Datos cargados en producción y su procedencia
+
+### 14.1 Origen
+- **Clientes y contratos de 2026**: reconstruidos a partir de las **65 facturas de venta de 2026 de Holded** (API `GET /api/invoicing/v1/documents/invoice` y `/contacts`) + aclaraciones del dueño. Los datos de Holded se procesaron fuera de la app (script puntual); **no hay sincronización continua**.
+- **Equipo**: dado por el dueño (B9: Ana, Cristian, Cristian 2, Bea, Ricardo, Oier, Javi, Maider, Kiara; ABX: Iñaki, Raquel; canal "B9 Business (anuncios)").
+- **Drunkat**: orden de ejecución de ABX encontrada en Google Drive (plan *Content Boost 360*, 1.290 €/mes, permanencia 3 meses, contacto Imanol Salvador).
+
+### 14.2 Reglas aplicadas en la carga (para replicarlas si se reimporta)
+| Situación | Tratamiento |
+|---|---|
+| Facturado en oct/nov 2026 con concepto recurrente | Cliente **activo**; €/mes = última factura; planes trimestrales ÷ 3; inicio = primera factura; duración 6 meses (3 si trimestral) |
+| Sigue facturándose después de terminar su periodo de 6 meses | Se considera renovado: el contrato actual empieza en el último múltiplo de 6 meses (evita avisos de "vencido" falsos); `fecha_alta` conserva la primera factura |
+| Plan recurrente que dejó de facturarse | Cliente **baja**, contrato `no_renueva` con fechas reales |
+| Trabajo suelto (grabación, locución, branding, consultoría…) | Cliente **baja** con nota "Trabajo puntual", contrato con `importe_mensual = 0`, `importe_unico = total`, `no_renueva`. **No cuenta para la tasa de renovación.** |
+| Facturas emitidas a **B9 Business & Digital Consulting** | El cliente es la **empresa final** que figura en el concepto (Gabi Sola, MTX, Valeria, Beatriz Sellés, Dental Amezola, Asier Arteaga, Izpira…), con nota "Facturado a través de B9 Business & Digital Consulting (anuncios)" |
+| Persona física con sociedad | Una sola ficha: "Asier Arteaga (AAACOACHING SL)"; el plan anterior queda como contrato `renovado` en su historial |
+
+### 14.3 Correcciones confirmadas por el dueño
+Leire Psicóloga: plan de 6 meses prepagado (4.859 € → 809,83 €/mes, 13/08/2026–13/02/2027) · Asier Arteaga: activo vía AAACOACHING, 2.100 €/mes · Home Rental San Sebastián: branding en 2 pagos de 1.500 € (puntual) · Lorea Bihotz: 3.000 € de bienvenida (pago único; cuota posterior por confirmar) · Drunkat = Okey Okao Soluciones Online · Iñaki (ABX) es responsable comercial de Lorea Bihotz, Benta Berri y Drunkat · Propuesta "gchjgvkjmnb – Podcast 10" = Dezetaa Value Consulting (aceptada).
+
+### 14.4 Pendientes de datos
+Email y clientes de Raquel (ABX) · cuota posterior de Lorea Bihotz · responsables internos por cliente · dos facturas de B9 Business sin cliente asignable (890 € "Gestión de contenido", abril; 1.488 € "Plan estudio 2 meses", abril) · propuestas históricas (estaban en conversaciones de Claude; pueden importarse con el script o subirse con el conector) · propuestas de Rosario y Ania (vendidas por Iñaki).
+
+---
+
+## 15. Guía de integración en el CRM universal (TypeScript)
+
+> No se ha podido inspeccionar `benatsanz/b9-tracker` (repositorio privado sin acceso al redactar este documento). Esta guía es válida para cualquier proyecto TypeScript; adaptar los nombres al stack real del CRM universal.
+
+### 15.1 Qué se integra (alcance funcional mínimo, sin pérdida)
+1. Modelo de datos completo (§6) y **todas** las reglas de §7.
+2. Flujos de propuesta: alta, versiones, seguimiento 7/30, aceptar, denegar, máquina de estados (§9.2–9.4).
+3. Clientes, contratos encadenados, responsables, notas, archivos (§9.5).
+4. Renovaciones con las 4 acciones y la comprobación diaria (§9.6, §9.14).
+5. Extracción IA y lógica de destino (lead nuevo / versión / upsell) (§9.7–9.8).
+6. Entradas automáticas: conector MCP para Claude, endpoint de ingesta, importación en bloque (§9.9–9.11).
+7. Dashboard con las fórmulas exactas (§9.12).
+8. Notificaciones y emails idempotentes (§9.13).
+9. Roles con la garantía "Equipo nunca ve importes" (§8).
+10. CSV (§9.16).
+
+### 15.2 Estrategias posibles
+
+| Estrategia | Descripción | Pros | Contras | Recomendación |
+|---|---|---|---|---|
+| **A. Módulo nativo** | Portar esquema, lógica y pantallas al CRM universal (un módulo "Ventas / Propuestas") | Una sola app, un solo login, datos unificados | Más trabajo de UI; hay que traducir RLS si el CRM universal no usa Postgres/Supabase | ✅ Si el CRM universal usa Postgres (idealmente Supabase) |
+| **B. Servicio enlazado** | Mantener este CRM como servicio y consumirlo desde el universal (API/iframe/SSO) | Rápido; nada se rompe | Dos apps, dos logins (salvo SSO), datos duplicados | Transición temporal |
+| **C. Híbrida** | Mover primero **base de datos + lógica de servidor** (`lib/`, RPC) al universal; la UI actual sigue apuntando a la nueva base de datos hasta reescribirla | Migración gradual sin parar el negocio | Coordinación de despliegues | ✅ Si se quiere migrar sin corte |
+
+### 15.3 Qué se puede reutilizar tal cual y qué hay que reescribir
+
+| Pieza | Reutilización | Notas |
+|---|---|---|
+| `supabase/migrations/*.sql` (o `instalar.sql`) | **Tal cual** en Postgres/Supabase | Si el universal es multi-empresa, añadir `organizacion_id` (§15.5). Si se usan nombres en inglés, renombrar con el glosario (§3). |
+| `src/lib/extraccion.ts` | **Tal cual** | Depende de `@anthropic-ai/sdk` y `zod`. Mantener modelo, esquema, prompt y *fallbacks*. |
+| `src/lib/ingesta.ts` | Casi tal cual | Recibe un `SupabaseClient`; con otro ORM, sustituir las consultas manteniendo `planificar` (normalización + sufijos societarios + prioridad versión > upsell > nuevo). |
+| `src/lib/diario.ts`, `src/lib/email.ts` | Casi tal cual | Mantener claves de idempotencia y umbrales. Programar con el cron del universal (o Vercel Schedules). |
+| `src/app/api/mcp/[token]/route.ts` | **Tal cual** como Route Handler (Next.js) o adaptado a otro framework HTTP | Respetar el 404 de descubrimiento OAuth y que el dominio sea público. Si el universal tiene OAuth, se puede migrar a un conector con OAuth en lugar del token en la URL. |
+| `src/app/api/ingesta/route.ts`, `api/export/*` | Casi tal cual | |
+| `src/lib/etiquetas.ts`, `csv.ts` | Tal cual | Etiquetas, colores y formatos en español. |
+| Componentes React (`src/components`, páginas) | Reutilizables si el universal usa React + Tailwind | Las utilidades `btn-*`, `input`, `tarjeta`… están en `globals.css` (`@utility`). Sustituir por el sistema de diseño del universal si lo tiene. |
+| Server Actions | Si el universal es Next.js App Router, tal cual | En otros frameworks, convertirlas en endpoints/handlers equivalentes conservando validaciones. |
+| Auth (`sesion.ts`, middleware, trigger `alta_usuario`) | **Reescribir** según la autenticación del universal | Mantener: invitación por email, roles, usuario inactivo sin acceso, dueño pre-registrado, no poder cambiarse el propio rol. |
+
+### 15.4 Si el CRM universal **no** usa Supabase/Postgres con RLS
+Las garantías de RLS deben reimplementarse en la capa de servidor del universal (una función de autorización por recurso):
+- **Equipo**: filtrar clientes por asignación (`cliente_responsables` → `equipo.usuario_id = usuario`), y **no devolver nunca** `contratos`, `propuestas`, `motivos` ni campos de importe en ninguna respuesta (incluidos listados, exportaciones y búsquedas).
+- **Comercial**: todo salvo administración.
+- Las funciones RPC (§7.7) deben convertirse en **servicios transaccionales** (una transacción por operación) con las mismas precondiciones y efectos, y los triggers en lógica de dominio que se ejecute siempre (no solo desde la UI): denegar sin motivo imposible, fecha de fin calculada, baja con motivo, historial de estados, descarte automático de versiones al aceptar.
+
+### 15.5 Multi-empresa (si el CRM universal da servicio a varias marcas/sociedades)
+- Añadir `organizacion_id uuid not null` a todas las tablas de negocio (`clientes`, `oportunidades`, `propuestas`, `contratos`, `equipo`, `servicios`, `funciones_internas`, `configuracion`, `notificaciones`, `recordatorios`, `motivos`, `notas`, `archivos`, `avisos_renovacion`, `emails_enviados`, `invitaciones`).
+- Añadir la condición de organización a **todas** las políticas RLS y funciones (`mi_rol()` pasaría a ser por organización).
+- La detección de cliente/versión (`planificar`) y la deduplicación por hash deben acotarse a la organización.
+- `configuracion.objetivo_mrr` por organización.
+- B9 Creative Studios, B9 Business & Digital Consulting y ABX podrían modelarse como organizaciones distintas o como "canales" de una misma organización (hoy son: B9 = organización, ABX = `equipo.empresa`, B9 Business = persona-canal en `equipo`).
+
+### 15.6 Plan de migración paso a paso (estrategia A/C)
+1. **Acceso y lectura**: dar acceso al repositorio del universal; leer este documento y `README.md`; levantar este CRM en local (§16).
+2. **Esquema**: aplicar las migraciones en la base de datos del universal (en un esquema propio, p. ej. `ventas`, o en `public` con prefijos), con los cambios de §15.5 si aplica. Ejecutar las pruebas de §16.3 contra la nueva base de datos.
+3. **Lógica de servidor**: copiar `lib/extraccion.ts`, `lib/ingesta.ts`, `lib/diario.ts`, `lib/email.ts`, `lib/csv.ts`, `lib/etiquetas.ts`; adaptar el cliente de base de datos.
+4. **Endpoints**: portar `api/mcp`, `api/ingesta`, `api/cron/diario`, `api/export/*`. Programar la comprobación diaria.
+5. **UI**: portar pantallas (o reescribirlas con el sistema de diseño del universal) siguiendo §9 (campos, validaciones, textos, estados).
+6. **Auth y roles**: mapear usuarios del universal a `direccion/comercial/equipo` (o a los roles equivalentes) y replicar §8.
+7. **Migración de datos** (corte):
+   - Exportar de producción: `pg_dump` del esquema `public` (tablas de §6) o `COPY` por tabla, más los objetos de los buckets `propuestas` y `clientes` (Storage API o `supabase storage cp`). Respetar el orden de claves foráneas: `equipo` → `funciones_internas`/`servicios` → `clientes` → `cliente_responsables` → `oportunidades` → `propuestas` → `propuesta_servicios`/`propuesta_eventos` → `contratos` → `avisos_renovacion` → `motivos` → `recordatorios`/`notas`/`archivos` → `notificaciones`/`emails_enviados`/`configuracion`.
+   - **Conservar los UUID** (los enlaces internos de notificaciones, emails y el historial dependen de ellos).
+   - Los usuarios (`usuarios`) dependen de `auth.users`: recrearlos en la autenticación del universal y reasignar por email.
+8. **Cambiar integraciones al nuevo dominio**: URL del conector en claude.ai (nuevo `MCP_SECRET`), `CRM_URL` del Apps Script, cron, redirecciones de Google OAuth, `NEXT_PUBLIC_SITE_URL`, remitente de Resend.
+9. **Verificación** (checklist §15.7) y apagado de este proyecto (pausar Vercel, mantener Supabase en solo lectura unas semanas).
+
+### 15.7 Checklist de aceptación de la integración
+- [ ] Denegar sin motivo es imposible también llamando a la API directamente.
+- [ ] Aceptar una versión descarta las otras versiones abiertas y crea/actualiza el cliente sin duplicarlo (mismo email o mismo nombre sin sufijos societarios).
+- [ ] La fecha de fin se calcula sola y se puede editar y revertir.
+- [ ] Las 4 acciones de renovación producen exactamente los efectos de §7.7.
+- [ ] La comprobación diaria envía 30/15/7 una sola vez por contrato y umbral, y no duplica nada al ejecutarse dos veces.
+- [ ] Un usuario Equipo no obtiene ningún importe por ninguna vía (UI, API, exportación).
+- [ ] El conector de Claude funciona desde claude.ai (descubrimiento OAuth = 404, dominio público, `tools/call` crea la propuesta).
+- [ ] La extracción IA rellena los campos y no duplica archivos (hash).
+- [ ] Los KPIs del dashboard coinciden con los de este CRM para los mismos datos (MRR, cierre mes/90 días, MRR en riesgo, tasa de renovación excluyendo puntuales).
+- [ ] CSV abren correctamente en Excel en español.
+- [ ] Todo el texto de la interfaz sigue en español y la vista móvil no desborda.
+
+---
+
+## 16. Desarrollo local, pruebas y verificación
+
+### 16.1 Puesta en marcha
+```bash
+npm install
+npx supabase start            # Docker; aplica supabase/migrations
+cp .env.example .env.local    # pegar URL y claves que muestra el comando anterior; NEXT_PUBLIC_DEV_LOGIN=1
+node --env-file=.env.local scripts/datos-demo.mjs   # usuario aitor@demo.local / demo1234 y datos de ejemplo
+npm run dev
+```
+En entornos sin acceso a `ghcr.io`/ECR, `SUPABASE_INTERNAL_IMAGE_REGISTRY=docker.io npx supabase start -x realtime,edge-runtime,logflare,vector,imgproxy,supavisor,mailpit,studio,postgres-meta`.
+
+### 16.2 Datos de ejemplo (`scripts/datos-demo.mjs`)
+Se niega a ejecutarse contra un host que no sea local. Crea: usuario de Dirección, equipo (Aitor, Laura guionista, Marcos filmmaker, Comercial ABX), 4 oportunidades abiertas (una con versiones A/B, una enviada hace 35 días vendida por ABX, una en negociación con versión "final", un borrador), 2 clientes activos (uno con renovación a 21 días), 7 propuestas históricas decididas con motivos y un recordatorio para hoy.
+
+### 16.3 Pruebas realizadas (manuales y automatizadas con Playwright y SQL)
+| Área | Prueba | Resultado |
+|---|---|---|
+| Base de datos | Denegar sin motivo vía SQL | Rechazado por el trigger |
+| | `aceptar_propuesta` | Cliente creado, versión B descartada, contrato con fin calculado, responsables asignados |
+| | `denegar_propuesta` con comentario vacío / válido + recontactar | Error / denegada + recordatorio |
+| | `renovar_igual`, `no_renueva` | Nuevo periodo con setup 0 / cliente a baja programada |
+| | Instalación completa (`instalar.sql`) en base de datos vacía | 22 tablas/vistas, sin errores |
+| Roles | Acceso directo a la base de datos con usuarios Equipo, Comercial y no invitado | Equipo: 2 clientes, 0 contratos, 0 propuestas; no invitado: 0 en todo |
+| | UI por rol | Equipo: solo Clientes y Avisos, sin €, CSV 403; Comercial: sin Ajustes |
+| E2E (Playwright) | Login, alta con PDF, versión B, aceptar desde aviso, denegar con recontactar, renovar igual, no renueva, renovar con cambios + aceptar, dashboard, avisos | Correcto, sin errores de consola |
+| Móvil | Ancho de documento en iPhone 13 (390 px) en todas las pantallas | Sin desbordamiento |
+| Cron | Simulación de días (hoy, repetición, +8, +15, +16, +17, +20) | 30/15/7 una vez, sin duplicados, posponer y baja programada correctos |
+| Ingesta | 401 sin secreto, error claro sin clave de IA | Correcto |
+| Detección de cliente | Mayúsculas, sin tilde, sufijos "S.L."/", SL" | Correcto |
+| MCP | `initialize`, `notifications/initialized` (202), `tools/list`, `tools/call`, token inválido (401), descubrimiento OAuth (404) | Correcto; verificado desde claude.ai en producción |
+| IA | Propuesta real desde Claude en producción | Datos extraídos correctamente |
+
+No hay una batería de tests automatizados en el repositorio (las pruebas se hicieron con scripts ad hoc); **recomendado** añadir tests de integración SQL (pgTAP o scripts) para §7 y E2E con Playwright para §9 al integrarlo.
+
+---
+
+## 17. Operación: despliegue, registros, copias, secretos
+
+- **Despliegue**: push a `main` → Vercel compila (`next build`) y publica en producción. Vercel bloquea versiones de Next.js con vulnerabilidades conocidas (ocurrió con 15.5.4 → se actualizó a 15.5.29).
+- **Migraciones**: aplicar los SQL nuevos en Supabase (SQL Editor o `supabase db push`) **antes** de desplegar el código que los usa; regenerar `instalar.sql` (`npm run sql-instalacion`).
+- **Registros**: Vercel → proyecto → *Logs* (funciones, cron); *Settings → Cron Jobs* para lanzar la comprobación diaria a mano. Tabla `emails_enviados` para auditar emails.
+- **Copias de seguridad**: plan Free de Supabase = limitadas → contratar Pro (copias diarias y sin pausas).
+- **Rotación de secretos**: generar nuevo valor en Vercel → *Redeploy*. Para `MCP_SECRET`, actualizar después la URL del conector en claude.ai (Ajustes del CRM muestra la nueva). Para `INGESTA_SECRET`, actualizar la propiedad del Apps Script.
+- **Tokens temporales usados durante la construcción** (Supabase y Vercel, para configurar por API): eran de corta duración; revisar y borrar en *Supabase → Account → Access Tokens* y *Vercel → Account → Tokens* si siguen existiendo.
+
+---
+
+## 18. Limitaciones conocidas, deuda técnica y decisiones de diseño
+
+### 18.1 Limitaciones y deuda
+| # | Tema | Impacto | Propuesta |
+|---|---|---|---|
+| L1 | Sin base de datos de staging: las previews de Vercel usan la de producción | Riesgo al probar previews | Crear un proyecto Supabase de staging y variables por entorno |
+| L2 | Emails simulados hasta configurar Resend y DNS | No llegan avisos por email | Completar Resend + DNS |
+| L3 | App de Google en modo prueba | Cada usuario debe añadirse a mano en Google Cloud | Completar la página de marca y publicar la app |
+| L4 | Supabase Free | Pausa por inactividad, copias limitadas | Plan Pro |
+| L5 | Sin tests automatizados en el repositorio | Regresiones posibles | Ver §16.3 |
+| L6 | Holded solo como carga inicial | Facturación real y CRM pueden divergir | Integración periódica (contactos/facturas) o webhook |
+| L7 | "Vendida por" es por propuesta; los clientes importados no tienen propuesta → no aparecen en "Rendimiento por vendedor" | KPI de vendedores incompleto para el histórico | Añadir `canal`/`vendedor` a `clientes` o crear propuestas históricas |
+| L8 | Trabajos puntuales se guardan como clientes `baja` | Semántica forzada | Estado o tipo de cliente "puntual" |
+| L9 | El conector de Claude usa token en la URL | Si la URL se filtra, cualquiera puede crear propuestas (no leer) | Rotar `MCP_SECRET`; a futuro, conector con OAuth |
+| L10 | Límite de 4,5 MB en `/api/ingesta` (Vercel) | PDFs grandes desde Drive se saltan | Subida directa a Storage + aviso |
+| L11 | `planificar` carga hasta 5.000 oportunidades/clientes en memoria | Correcto a esta escala; no escala indefinidamente | Columna normalizada indexada (`empresa_clave`) |
+| L12 | Comprobación diaria sin bloqueo concurrente | Dos ejecuciones simultáneas podrían intentar el mismo email (la clave única lo impide, pero se registra un "repetido") | Advisory lock |
+
+### 18.2 Decisiones de diseño (y por qué)
+- **Oportunidad + versiones**: un cliente recibe varias opciones (A, B, final); agruparlas permite que al aceptar una se descarten las demás y que las métricas de cierre no cuenten opciones descartadas como pérdidas.
+- **Contratos como periodos encadenados** (en lugar de actualizar uno): conserva el historial de importes, permite medir la tasa de renovación y que el MRR cuente el periodo en curso aunque ya esté renovado.
+- **Responsable comercial y personas en `equipo` (no en `usuarios`)**: los comerciales de ABX y el equipo de B9 deben recibir avisos y asignarse sin necesitar login.
+- **Reglas en la base de datos**: hay cuatro vías de entrada (UI, script, Drive, Claude); solo así se garantiza que todas cumplen las mismas reglas.
+- **IA solo en el servidor y con salida estructurada**: la clave nunca llega al navegador; el esquema Zod garantiza datos válidos y limita los servicios al catálogo.
+- **Idempotencia por hash y por clave**: las integraciones automáticas pueden reintentar sin crear duplicados.
+- **Conector MCP sin estado**: compatible con funciones *serverless* sin almacenamiento de sesión.
+- **Región `fra1` + Supabase Frankfurt**: latencia baja desde España y datos en la UE (RGPD).
+- **Registro por email/contraseña desactivado**: con invitaciones por email, una cuenta con contraseña sin verificar podría suplantar a un invitado.
+
+---
+
+## 19. Anexos
+
+### 19.1 Migraciones (orden y contenido)
+| Archivo | Contenido |
+|---|---|
+| `20261117000001_modelo_datos.sql` | Enums, todas las tablas base, vistas `v_propuestas`, triggers de propuestas/contratos, alta de usuarios, RLS, buckets y políticas de Storage, catálogos iniciales |
+| `20261118000001_aceptar_denegar_clientes.sql` | `equipo.empresa`, `propuestas.vendida_por` y `contrato_renovado_id`, responsable comercial → equipo, `v_contratos`, RPC de aceptar/denegar/renovaciones/baja, trigger de baja |
+| `20261119000001_ingesta_ia.sql` | `propuestas.revisada` y `origen`, recreación de `v_propuestas` |
+| `20261120000001_dashboard_avisos.sql` | `configuracion` (objetivo 50.000), `emails_enviados` |
+| `20261121000001_roles.sql` | `alta_usuario` con enlace a equipo, trigger `usuarios_proteger` |
+| `20261122000001_dueno.sql` | "Primer usuario = Dirección" solo si no hay invitaciones |
+| `20261123000001_origen_claude.sql` | `origen` admite `claude` |
+
+### 19.2 Colores de estado (Tailwind)
+Borrador `zinc-100/700` · Enviada `sky-100/800` · En negociación `amber-100/800` · Aceptada `emerald-100/800` · Denegada `red-100/800` · Sin respuesta `zinc-200/600` · Descartada `zinc-100/500` tachado. Cliente: Onboarding `sky`, Activo `emerald`, En pausa `amber`, Baja programada `orange`, Baja `zinc`. Color de marca `#7c3aed` (`marca-500`).
+
+### 19.3 Formatos
+- Moneda: `Intl.NumberFormat("es-ES", { style: "currency", currency: "EUR" })`, sin decimales en listados y con 2 en la ficha de propuesta.
+- Fechas: `dd/mm/aaaa`; fecha-hora en `Europe/Madrid`; "hoy" calculado en `Europe/Madrid`.
+
+### 19.4 Historial del proyecto
+| Fecha | Hito |
+|---|---|
+| 17/11/2026 | Fase 1: modelo de datos y propuestas |
+| 18/11/2026 | Fase 2: aceptar/denegar, clientes, renovaciones |
+| 18/11/2026 | Fase 3: IA, importación, Drive |
+| 18/11/2026 | Fase 4: dashboard, emails, comprobación diaria |
+| 19/11/2026 | Fase 5: roles, instalación, README; despliegue en Supabase + Vercel; Google OAuth |
+| 19/11/2026 | Conector de Claude (MCP) operativo en producción |
+| 19–20/11/2026 | Carga de datos reales desde Holded y correcciones del dueño |
+| 13/12/2026 | Este documento |

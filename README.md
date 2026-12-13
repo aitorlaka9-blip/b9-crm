@@ -10,6 +10,8 @@ CRM interno de **B9 Creative Studios**: propuestas comerciales, clientes, renova
 
 Funciona en el móvil y en el ordenador. Todo el texto está en español.
 
+> **Desarrolladores:** la especificación funcional y técnica completa (modelo de datos, reglas, endpoints, roles y guía de integración) está en [`docs/ESPECIFICACION_CRM_B9.md`](docs/ESPECIFICACION_CRM_B9.md).
+
 ---
 
 ## Índice
